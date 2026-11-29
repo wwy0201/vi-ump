@@ -97,8 +97,10 @@ class TvMainActivity : Activity(), TvHost {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (current?.onKey(keyCode, event) == true) return true
-        // 兜底：切页后焦点没落下来时，先补焦点，遥控器至少不会整屏失灵
-        if (container.findFocus() == null && isDpadKey(keyCode)) {
+        // 兜底：切页后焦点没落下来时，先补焦点，遥控器至少不会整屏失灵。
+        // "焦点在页面根布局上"也算没落下来：根布局没有高亮，方向键也不会自己往子视图走。
+        val focused = container.findFocus()
+        if (isDpadKey(keyCode) && (focused == null || focused === current?.view)) {
             ensureFocus(current ?: return super.onKeyDown(keyCode, event))
         }
         return super.onKeyDown(keyCode, event)
@@ -159,8 +161,14 @@ class TvMainActivity : Activity(), TvHost {
 
     /** 当前页没有任何焦点时，按「首选落点 → 内容根视图」的顺序补一次，避免遥控器整屏失灵。 */
     private fun ensureFocus(screen: TvScreen) {
-        if (container.findFocus() != null) return
+        val focused = container.findFocus()
+        if (focused != null && focused !== screen.view) return
         screen.requestInitialFocus()
+        val now = container.findFocus()
+        if (now != null && now !== screen.view) return
+        // 首选落点没接住（焦点为空，或仍停在页面根布局上）：往下找第一个可聚焦的后代。
+        // 根布局自己拿着焦点是"假有焦点"——它没有高亮，方向键又不会往子视图走。
+        screen.view.focusSearch(View.FOCUS_FORWARD)?.let { if (it !== screen.view) it.requestFocus() }
         if (container.findFocus() != null) return
         screen.view.isFocusable = true
         screen.view.isFocusableInTouchMode = true

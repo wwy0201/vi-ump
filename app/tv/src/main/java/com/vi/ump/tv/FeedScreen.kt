@@ -88,6 +88,11 @@ class FeedScreen(
                 clipToPadding = false
             }
             grid.adapter = FeedAdapter()
+            // 顺序有讲究：**必须放在 setAdapter 之后**。4.4 的 AbsListView 在换适配器/数据变化时
+            // 会把 focusable 复位成 false（实测 setAdapter 之后 isFocusable=false），
+            // 于是 requestFocus() 返回 false，焦点只能掉到根布局——用户看到的就是"没焦点"
+            grid.isFocusable = true
+            grid.isFocusableInTouchMode = true
             grid.setOnItemClickListener { _, _, position, _ -> open(position) }
             /**
              * 4.4 的 GridView 有个坑：**没有子项时拿到焦点不会自动选中第 0 格**，
@@ -127,11 +132,23 @@ class FeedScreen(
         } else {
             // 没有栏目条时焦点直接落在网格：等布局完成再抢，抢完立刻补一个选中项，
             // 否则 4.4 上会停在 selectedItemPosition = -1 的"有焦点但没选中"状态
-            grid.post {
-                grid.requestFocus()
-                ensureSelection()
-            }
+            grid.post { focusGrid() }
         }
+    }
+
+    /** 网格 focusable 会被 4.4 的 AbsListView 复位，抢焦点前一律先重申一次。 */
+    private fun focusGrid() {
+        grid.isFocusable = true
+        grid.isFocusableInTouchMode = true
+        val ok = grid.requestFocus()
+        if (!ok) {
+            android.util.Log.w(
+                "UmpFocus",
+                "grid.requestFocus=false focusable=${grid.isFocusable} itm=${grid.isFocusableInTouchMode} " +
+                    "shown=${grid.isShown} count=${grid.count}",
+            )
+        }
+        ensureSelection()
     }
 
     /** 网格有内容却没有任何选中项时，把选择框落到第 0 格（焦点/数据变化后都要补一次）。 */
@@ -150,9 +167,10 @@ class FeedScreen(
      * 数据刷新完成后焦点仍为空，就再抢一次网格。
      */
     private fun focusGridIfIdle() {
-        if (root.findFocus() != null) return
-        grid.requestFocus()
-        ensureSelection()
+        val focused = root.findFocus()
+        // 根布局自己拿着焦点也算"没落下来"：它没有高亮，按键又不会往子视图走
+        if (focused != null && focused !== root) return
+        focusGrid()
     }
 
     fun selectChannel(id: String) {
