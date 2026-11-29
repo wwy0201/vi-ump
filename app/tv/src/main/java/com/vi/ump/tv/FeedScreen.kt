@@ -89,6 +89,13 @@ class FeedScreen(
             }
             grid.adapter = FeedAdapter()
             grid.setOnItemClickListener { _, _, position, _ -> open(position) }
+            /**
+             * 4.4 的 GridView 有个坑：**没有子项时拿到焦点不会自动选中第 0 格**，
+             * `selectedItemPosition` 会一直是 -1 —— 选择框不画、OK 键 `open(-1)` 等于什么都没点。
+             * 没有 channels 的源（抖音这种单流首页）焦点是直接落在网格上的，
+             * 而数据是异步回来的，正好踩中这条：页面出来了、内容也刷出来了，遥控器却"没焦点"。
+             */
+            grid.setOnFocusChangeListener { _, hasFocus -> if (hasFocus) ensureSelection() }
             grid.setOnKeyListener { _, keyCode, event ->
                 if (event.action == KeyEvent.ACTION_UP &&
                     (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER)
@@ -112,7 +119,40 @@ class FeedScreen(
     }
 
     override fun requestInitialFocus() {
-        if (channels.isNotEmpty()) channelBar.getChildAt(0)?.requestFocus() else grid.requestFocus()
+        if (channels.isNotEmpty()) {
+            channelBar.getChildAt(0)?.requestFocus()
+            // 有栏目条时焦点在 chip 上，但网格的选择框也要先落一格：
+            // 否则第一次按下键时 grid.selectedItemPosition 还是 -1，选择框要等再按一次才出现
+            grid.post { ensureSelection() }
+        } else {
+            // 没有栏目条时焦点直接落在网格：等布局完成再抢，抢完立刻补一个选中项，
+            // 否则 4.4 上会停在 selectedItemPosition = -1 的"有焦点但没选中"状态
+            grid.post {
+                grid.requestFocus()
+                ensureSelection()
+            }
+        }
+    }
+
+    /** 网格有内容却没有任何选中项时，把选择框落到第 0 格（焦点/数据变化后都要补一次）。 */
+    private fun ensureSelection() {
+        if (grid.count <= 0) return
+        if (grid.selectedItemPosition !in 0 until grid.count) {
+            grid.setSelection(0)
+            grid.smoothScrollToPosition(0)
+        }
+    }
+
+    /**
+     * 数据到了以后再看一眼焦点。抖音这种没有栏目条的源，进入页面时网格还是空的，
+     * 部分 4.4 盒子会**拒绝**给一个没有子项的 GridView 焦点，焦点就掉在根布局上
+     * ——根布局没有高亮，用户看到的就是"整屏没焦点、按什么都没反应"。
+     * 数据刷新完成后焦点仍为空，就再抢一次网格。
+     */
+    private fun focusGridIfIdle() {
+        if (root.findFocus() != null) return
+        grid.requestFocus()
+        ensureSelection()
     }
 
     fun selectChannel(id: String) {
@@ -153,6 +193,7 @@ class FeedScreen(
                 hasMore = hit.hasMore
                 status.text = "已加载 ${items.size} 条"
                 (grid.adapter as? FeedAdapter)?.notifyDataSetChanged()
+                grid.post { ensureSelection(); focusGridIfIdle() }
                 return
             }
         }
@@ -187,6 +228,9 @@ class FeedScreen(
                         PagedResult(items = items.toList(), page = pageNo, hasMore = hasMore, skipped = paged.skipped),
                     )
                     (grid.adapter as? FeedAdapter)?.notifyDataSetChanged()
+                    // 数据是异步刷进来的：网格可能早已拿到焦点但没有选中项，这里补一次，
+                    // 否则选择框永远不出现、OK 键落在 -1 上（抖音源就是这种"有内容但点不动"）
+                    grid.post { ensureSelection(); focusGridIfIdle() }
                 }.onFailure { e ->
                     status.text = "加载失败：${e.message ?: e.javaClass.simpleName}（按 OK 或返回重试）"
                 }
@@ -201,11 +245,18 @@ class FeedScreen(
             loadPage(1, reset = true)
             return
         }
-        if (position == items.size) {
+        // selectedItemPosition 可能是 -1（见 init 里那段注释）：兜底到第 0 格，
+        // 绝不能让"按了 OK 没反应"成为用户看到的结论
+        val at = if (position in 0..items.size) position else grid.selectedItemPosition
+        if (at !in 0..items.size) {
+            ensureSelection()
+            return
+        }
+        if (at == items.size) {
             if (hasMore) loadPage(pageNo + 1, reset = false)
             return
         }
-        val item = items.getOrNull(position) ?: return
+        val item = items.getOrNull(at) ?: return
         // TV 没有"默认自动播放"设置：视频/音频点开即播，固定自动打开。
         host.openDetail(item, autoOpen = item.kind != MediaKind.IMAGE)
     }
