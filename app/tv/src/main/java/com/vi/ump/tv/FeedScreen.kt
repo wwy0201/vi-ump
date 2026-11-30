@@ -6,6 +6,7 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.widget.AdapterView
 import android.widget.BaseAdapter
 import android.widget.GridView
 import android.widget.HorizontalScrollView
@@ -30,6 +31,7 @@ class FeedScreen(
     private val grid: GridView
     private val channelBar: LinearLayout
     private val title: TextView
+    private val moreFooter: TextView
 
     private val channels: List<ChannelSpec> = session.channels()
     private var activeChannelId: String? = channels.firstOrNull()?.id
@@ -101,6 +103,16 @@ class FeedScreen(
              * 而数据是异步回来的，正好踩中这条：页面出来了、内容也刷出来了，遥控器却"没焦点"。
              */
             grid.setOnFocusChangeListener { _, hasFocus -> if (hasFocus) ensureSelection() }
+            grid.setOnItemSelectedListener(object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, v: View?, position: Int, id: Long) {
+                    // 走到最后一行就自动续一页：用户不用非得把选择框挪到"加载更多"上
+                    if (hasMore && !loading && position >= items.size - 1) {
+                        loadPage(pageNo + 1, reset = false)
+                    }
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+            })
             grid.setOnKeyListener { _, keyCode, event ->
                 if (event.action == KeyEvent.ACTION_UP &&
                     (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER)
@@ -110,6 +122,35 @@ class FeedScreen(
                 } else false
             }
             root.addView(grid, ctx.fill(top = 6))
+
+            /**
+             * 「加载更多」**不能放进网格**。
+             *
+             * 它是个矮的控制行，一旦落在最后一行，同一行里那些高卡片的下沿就超出了 GridView
+             * 认为的"内容底"(它按最后一个子项的 bottom 算) —— 于是卡片被裁掉半截、标题整段不见，
+             * 用户看到的就是"下面那排图片显示不完整"。
+             * 放到网格外面的独立一行，网格里只剩高度一致的卡片，裁切问题从根上消失。
+             */
+            moreFooter = with(TvUi) {
+                ctx.tvText("加载更多…", 16f, TvUi.ACCENT).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(0, ctx.dp(12), 0, ctx.dp(12))
+                    background = ctx.focusBackground(TvUi.SURFACE, TvUi.SURFACE_FOCUS, 10)
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                    visibility = View.GONE
+                    setOnClickListener { requestNextPage() }
+                    setOnKeyListener { _, keyCode, event ->
+                        if (event.action == KeyEvent.ACTION_UP &&
+                            (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER)
+                        ) {
+                            requestNextPage()
+                            true
+                        } else false
+                    }
+                }
+            }
+            root.addView(moreFooter, ctx.matchWrap(top = 6))
         }
     }
 
@@ -131,8 +172,17 @@ class FeedScreen(
             grid.post { ensureSelection() }
         } else {
             // 没有栏目条时焦点直接落在网格：等布局完成再抢，抢完立刻补一个选中项，
-            // 否则 4.4 上会停在 selectedItemPosition = -1 的"有焦点但没选中"状态
-            grid.post { focusGrid() }
+            // 否则 4.4 上会停在 selectedItemPosition = -1 的"有焦点但没选中"状态。
+            // 网格还是空的（首屏正在拉数据）就先占住底部那一行，别让兜底逻辑把焦点丢给顶栏按钮
+            grid.post {
+                if (grid.count > 0) {
+                    focusGrid()
+                } else if (moreFooter.visibility == View.VISIBLE) {
+                    moreFooter.requestFocus()
+                } else {
+                    focusGrid()
+                }
+            }
         }
     }
 
@@ -160,6 +210,17 @@ class FeedScreen(
         }
     }
 
+    private fun requestNextPage() {
+        if (loading || !hasMore) return
+        loadPage(pageNo + 1, reset = false)
+    }
+
+    /** 「加载更多」那一行的可见性与文案，跟分页状态走。 */
+    private fun updateFooter() {
+        moreFooter.visibility = if (hasMore || loading) View.VISIBLE else View.GONE
+        moreFooter.text = if (loading) "正在加载…" else "加载更多…"
+    }
+
     /**
      * 数据到了以后再看一眼焦点。抖音这种没有栏目条的源，进入页面时网格还是空的，
      * 部分 4.4 盒子会**拒绝**给一个没有子项的 GridView 焦点，焦点就掉在根布局上
@@ -168,8 +229,10 @@ class FeedScreen(
      */
     private fun focusGridIfIdle() {
         val focused = root.findFocus()
-        // 根布局自己拿着焦点也算"没落下来"：它没有高亮，按键又不会往子视图走
-        if (focused != null && focused !== root) return
+        // 根布局自己拿着焦点、或者焦点还停在底部那行"正在加载"，都算"没落到内容上"：
+        // 数据到了就该把焦点交给网格（用户此时还没有真正开始操作内容）
+        if (focused != null && focused !== root && focused !== moreFooter) return
+        if (grid.count <= 0) return
         focusGrid()
     }
 
@@ -211,11 +274,13 @@ class FeedScreen(
                 hasMore = hit.hasMore
                 status.text = "已加载 ${items.size} 条"
                 (grid.adapter as? FeedAdapter)?.notifyDataSetChanged()
+                updateFooter()
                 grid.post { ensureSelection(); focusGridIfIdle() }
                 return
             }
         }
         loading = true
+        updateFooter()
         status.text = if (reset) "正在加载…" else "正在加载第 $next 页…"
         val activity = host as? TvMainActivity
         activity?.runIo {
@@ -246,10 +311,12 @@ class FeedScreen(
                         PagedResult(items = items.toList(), page = pageNo, hasMore = hasMore, skipped = paged.skipped),
                     )
                     (grid.adapter as? FeedAdapter)?.notifyDataSetChanged()
+                    updateFooter()
                     // 数据是异步刷进来的：网格可能早已拿到焦点但没有选中项，这里补一次，
                     // 否则选择框永远不出现、OK 键落在 -1 上（抖音源就是这种"有内容但点不动"）
                     grid.post { ensureSelection(); focusGridIfIdle() }
                 }.onFailure { e ->
+                    updateFooter()
                     status.text = "加载失败：${e.message ?: e.javaClass.simpleName}（按 OK 或返回重试）"
                 }
             }
@@ -265,13 +332,9 @@ class FeedScreen(
         }
         // selectedItemPosition 可能是 -1（见 init 里那段注释）：兜底到第 0 格，
         // 绝不能让"按了 OK 没反应"成为用户看到的结论
-        val at = if (position in 0..items.size) position else grid.selectedItemPosition
-        if (at !in 0..items.size) {
+        val at = if (position in items.indices) position else grid.selectedItemPosition
+        if (at !in items.indices) {
             ensureSelection()
-            return
-        }
-        if (at == items.size) {
-            if (hasMore) loadPage(pageNo + 1, reset = false)
             return
         }
         val item = items.getOrNull(at) ?: return
@@ -280,19 +343,12 @@ class FeedScreen(
     }
 
     private inner class FeedAdapter : BaseAdapter() {
-        override fun getCount(): Int = items.size + if (hasMore || loading) 1 else 0
+        // 网格里**只放真实条目**：「加载更多」是网格外的独立一行（见 init 里那段注释）
+        override fun getCount(): Int = items.size
         override fun getItem(position: Int): Any? = items.getOrNull(position)
         override fun getItemId(position: Int): Long = position.toLong()
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-            if (position >= items.size) {
-                val more = with(TvUi) {
-                    ctx.tvText(if (loading) "正在加载…" else "加载更多…", 17f, TvUi.ACCENT)
-                }
-                more.gravity = Gravity.CENTER
-                more.setPadding(0, with(TvUi) { ctx.dp(18) }, 0, with(TvUi) { ctx.dp(18) })
-                return more
-            }
             val item = items[position]
             // GridView 会把「加载更多」的 TextView 也回收进来；它没有 Holder，
             // 不能当卡片复用，否则 getChildAt(0) 为 null，直接 NPE。
@@ -325,12 +381,14 @@ class FeedScreen(
             holder.title.text = item.title
             holder.title.setTextColor(TvUi.TEXT)
             holder.title.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
-            holder.title.maxLines = 2
+            // 固定两行高度（不是 maxLines）：同一行里的卡片高度必须一致，
+            // 一高一矮时 GridView 会按最高的算行高，矮的那张下面空一块，看起来像"显示不完整"
+            holder.title.setLines(2)
             holder.title.ellipsize = TextUtils.TruncateAt.END
             holder.subtitle.text = listOfNotNull(item.subtitle, item.type).joinToString(" · ")
             holder.subtitle.setTextColor(TvUi.TEXT_DIM)
             holder.subtitle.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12f)
-            holder.subtitle.maxLines = 1
+            holder.subtitle.setLines(1)
 
             holder.image.scaleType = ImageView.ScaleType.CENTER_CROP
             holder.image.setBackgroundColor(Color.rgb(38, 38, 45))
